@@ -310,9 +310,14 @@ func Test_ProductionProvider(t *testing.T) {
 
 		workers.StartCookieCleanupWorker(config.CookieCleanupConfig{Interval: 3600, BatchSize: 100})
 
+		ctx, cancel := context.WithTimeout(context.Background(), constants.DefaultShutdownGracePeriod)
+		defer cancel()
+
 		var queries atomic.Int64
 		stopQuerying := make(chan struct{})
 		querying := make(chan struct{})
+		// started is closed when the first query has returned.
+		started := make(chan struct{})
 
 		go func() {
 			defer close(querying)
@@ -326,12 +331,22 @@ func Test_ProductionProvider(t *testing.T) {
 					t.Errorf("a query failed while a worker was still stopping: %v", err)
 					return
 				}
-				queries.Add(1)
+				if queries.Add(1) == 1 {
+					close(started)
+				}
 			}
 		}()
 
-		ctx, cancel := context.WithTimeout(context.Background(), constants.DefaultShutdownGracePeriod)
-		defer cancel()
+		// An idle worker stops in about a millisecond, which can be before the
+		// goroutine has run its first query. Stopping the worker only after
+		// that query has returned makes the queries run alongside the stop.
+		select {
+		case <-started:
+		case <-querying:
+			// The first query failed, and the goroutine has reported why.
+			_ = workers.StopCookieCleanupWorker(ctx)
+			t.FailNow()
+		}
 
 		if err := workers.StopCookieCleanupWorker(ctx); err != nil {
 			t.Fatalf("expected the cookie cleanup worker to stop cleanly, got %v", err)
@@ -340,10 +355,9 @@ func Test_ProductionProvider(t *testing.T) {
 		close(stopQuerying)
 		<-querying
 
-		// Without this the check would pass on a pool that served nothing.
-		if queries.Load() == 0 {
-			t.Error("no query ran while the worker was stopping")
-		}
+		// The wait on started above keeps this from passing on a pool that
+		// served nothing.
+		t.Logf("%d queries ran while the worker was stopping", queries.Load())
 	})
 
 	t.Run("shutdown closes the pool", func(t *testing.T) {
